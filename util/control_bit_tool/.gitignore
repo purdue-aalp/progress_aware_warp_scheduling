@@ -1,0 +1,4 @@
+*.xz
+*.o
+control_bit_tool
+*.cubin

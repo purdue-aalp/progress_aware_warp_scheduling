@@ -1,0 +1,930 @@
+// Copyright (c) 2018-2021, Mahmoud Khairy, Vijay Kandiah, Timothy Rogers, Tor
+// M. Aamodt, Nikos Hardavellas
+// Northwestern University, Purdue University, The University of British
+// Columbia
+// All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//
+// 1. Redistributions of source code must retain the above copyright notice,
+// this
+//    list of conditions and the following disclaimer;
+// 2. Redistributions in binary form must reproduce the above copyright notice,
+//    this list of conditions and the following disclaimer in the documentation
+//    and/or other materials provided with the distribution;
+// 3. Neither the names of Northwestern University, Purdue University,
+//    The University of British Columbia nor the names of their contributors
+//    may be used to endorse or promote products derived from this software
+//    without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+// POSSIBILITY OF SUCH DAMAGE.
+
+#include <bits/stdc++.h>
+#include <math.h>
+#include <stdio.h>
+#include <time.h>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "../ISA_Def/accelwattch_component_mapping.h"
+#include "../ISA_Def/blackwell_opcode.h"
+#include "../ISA_Def/hopper_opcode.h"
+#include "../ISA_Def/ampere_opcode.h"
+#include "../ISA_Def/kepler_opcode.h"
+#include "../ISA_Def/pascal_opcode.h"
+#include "../ISA_Def/trace_opcode.h"
+#include "../ISA_Def/turing_opcode.h"
+#include "../ISA_Def/volta_opcode.h"
+#include "../ISA_Def/blackwell_opcode.h"
+#include "abstract_hardware_model.h"
+#include "cuda-sim/cuda-sim.h"
+#include "cuda-sim/ptx_ir.h"
+#include "cuda-sim/ptx_parser.h"
+#include "gpgpu-sim/gpu-sim.h"
+#include "gpgpusim_entrypoint.h"
+#include "option_parser.h"
+#include "trace_driven.h"
+
+#include <unordered_set>
+
+// Simple macro to warn only once per unique key
+#define WARN_ONCE(key, message) \
+  do { \
+    static std::unordered_set<std::string> warned; \
+    if (warned.find(key) == warned.end()) { \
+      warned.insert(key); \
+      std::cout << message << std::endl; \
+    } \
+  } while(0)
+
+const trace_warp_inst_t *trace_shd_warp_t::get_next_trace_inst() {
+  if (trace_pc < warp_traces.size()) {
+    const shader_core_config *config = get_shader()->get_config();
+    trace_warp_inst_t *new_inst =
+        new trace_warp_inst_t(config);
+    new_inst->parse_from_trace_struct(
+        warp_traces[trace_pc], m_kernel_info->OpcodeMap,
+        m_kernel_info->m_tconfig, m_kernel_info->m_kernel_trace_info);
+    trace_pc++;
+    if(new_inst->op == NO_OP || (new_inst->m_is_gmma_wait && config->ignore_wgmma_wait)) {
+      delete new_inst;
+      return NULL;
+    }
+    else return new_inst;
+  } else
+    return NULL;
+}
+
+void trace_shd_warp_t::clear() {
+  trace_pc = 0;
+  warp_traces.clear();
+}
+
+// functional_done
+bool trace_shd_warp_t::trace_done() { return trace_pc == (warp_traces.size()); }
+
+address_type trace_shd_warp_t::get_start_trace_pc() {
+  assert(warp_traces.size() > 0);
+  return warp_traces[0].m_pc;
+}
+
+address_type trace_shd_warp_t::get_pc() {
+  assert(warp_traces.size() > 0);
+  assert(trace_pc < warp_traces.size());
+  return warp_traces[trace_pc].m_pc;
+}
+
+trace_kernel_info_t::trace_kernel_info_t(dim3 gridDim, dim3 blockDim,
+                                         trace_function_info *m_function_info,
+                                         trace_parser *parser,
+                                         class trace_config *config,
+                                         kernel_trace_t *kernel_trace_info)
+    : kernel_info_t(gridDim, blockDim, m_function_info,
+                    kernel_trace_info->cuda_stream_id) {
+  m_parser = parser;
+  m_tconfig = config;
+  m_kernel_trace_info = kernel_trace_info;
+  m_was_launched = false;
+
+  // resolve the binary version
+  
+  if (kernel_trace_info->binary_verion == BLACKWELL_B200_BINART_VERSION)
+    OpcodeMap = &Blackwell_OpcodeMap;
+  else if (kernel_trace_info->binary_verion == HOPPER_H100_BINART_VERSION)
+    OpcodeMap = &Hopper_OpcodeMap;
+  else if (kernel_trace_info->binary_verion == AMPERE_RTX_BINART_VERSION ||
+      kernel_trace_info->binary_verion == AMPERE_A100_BINART_VERSION)
+    OpcodeMap = &Ampere_OpcodeMap;
+  else if (kernel_trace_info->binary_verion == VOLTA_BINART_VERSION)
+    OpcodeMap = &Volta_OpcodeMap;
+  else if (kernel_trace_info->binary_verion == PASCAL_TITANX_BINART_VERSION ||
+           kernel_trace_info->binary_verion == PASCAL_P100_BINART_VERSION)
+    OpcodeMap = &Pascal_OpcodeMap;
+  else if (kernel_trace_info->binary_verion == KEPLER_BINART_VERSION)
+    OpcodeMap = &Kepler_OpcodeMap;
+  else if (kernel_trace_info->binary_verion == TURING_BINART_VERSION)
+    OpcodeMap = &Turing_OpcodeMap;
+  else {
+    printf("unsupported binary version: %d\n",
+           kernel_trace_info->binary_verion);
+    fflush(stdout);
+    exit(0);
+  }
+}
+
+void trace_kernel_info_t::get_next_threadblock_traces(
+    std::vector<std::vector<inst_trace_t> *> threadblock_traces) {
+  m_parser->get_next_threadblock_traces(
+      threadblock_traces, m_kernel_trace_info->trace_verion,
+      m_kernel_trace_info->enable_lineinfo, m_kernel_trace_info->pipeReader);
+}
+
+types_of_operands get_oprnd_type(op_type op, special_ops sp_op) {
+  switch (op) {
+    case SP_OP:
+    case SFU_OP:
+    case SPECIALIZED_UNIT_2_OP:
+    case SPECIALIZED_UNIT_3_OP:
+    case DP_OP:
+    case LOAD_OP:
+    case STORE_OP:
+      return FP_OP;
+    case INTP_OP:
+    case SPECIALIZED_UNIT_4_OP:
+      return INT_OP;
+    case ALU_OP:
+      if ((sp_op == FP__OP) || (sp_op == TEX__OP) || (sp_op == OTHER_OP))
+        return FP_OP;
+      else if (sp_op == INT__OP)
+        return INT_OP;
+    default:
+      return UN_OP;
+  }
+}
+
+bool trace_warp_inst_t::parse_from_trace_struct(
+    const inst_trace_t &trace,
+    const std::unordered_map<std::string, OpcodeChar> *OpcodeMap,
+    const class trace_config *tconfig,
+    const class kernel_trace_t *kernel_trace_info) {
+  // fill the inst_t and warp_inst_t params
+
+  // fill active mask
+  active_mask_t active_mask = trace.mask;
+  set_active(active_mask);
+
+  // fill and initialize common params
+  m_decoded = true;
+  pc = (address_type)trace.m_pc;
+
+  isize =
+      16;  // starting from MAXWELL isize=16 bytes (including the control bytes)
+  for (unsigned i = 0; i < MAX_OUTPUT_VALUES; i++) {
+    out[i] = 0;
+  }
+  for (unsigned i = 0; i < MAX_INPUT_VALUES; i++) {
+    in[i] = 0;
+  }
+
+  is_vectorin = 0;
+  is_vectorout = 0;
+  pred = 0;
+  ar1 = 0;
+  ar2 = 0;
+  memory_op = no_memory_op;
+  data_size = 0;
+  op = ALU_OP;
+  sp_op = OTHER_OP;
+  mem_op = NOT_TEX;
+  const_cache_operand = 0;
+  oprnd_type = UN_OP;
+
+  // get the opcode
+  std::vector<std::string> opcode_tokens = trace.get_opcode_tokens();
+  std::string opcode1 = opcode_tokens[0];
+
+  std::unordered_map<std::string, OpcodeChar>::const_iterator it =
+      OpcodeMap->find(opcode1);
+  if (it != OpcodeMap->end()) {
+    m_opcode = it->second.opcode;
+    op = (op_type)(it->second.opcode_category);
+    const std::unordered_map<unsigned, unsigned> *OpcPowerMap = &OpcodePowerMap;
+    std::unordered_map<unsigned, unsigned>::const_iterator it2 =
+        OpcPowerMap->find(m_opcode);
+    if (it2 != OpcPowerMap->end()) sp_op = (special_ops)(it2->second);
+    oprnd_type = get_oprnd_type(op, sp_op);
+  } else {
+    WARN_ONCE(trace.opcode, 
+            "WARNING:  unmodeled instruction : " + trace.opcode + 
+            " (further instances will be silently ignored)");
+    m_opcode = OP_NOP;
+    op = NO_OP;
+    sp_op = OTHER_OP;
+    oprnd_type = UN_OP;
+    // assert(0 && "undefined instruction");
+  }
+  std::string opcode = trace.opcode;
+  if (opcode1 == "MUFU") {  // Differentiate between different MUFU operations
+                            // for power model
+    if ((opcode == "MUFU.SIN") || (opcode == "MUFU.COS")) sp_op = FP_SIN_OP;
+    if ((opcode == "MUFU.EX2") || (opcode == "MUFU.RCP")) sp_op = FP_EXP_OP;
+    if (opcode == "MUFU.RSQ") sp_op = FP_SQRT_OP;
+    if (opcode == "MUFU.LG2") sp_op = FP_LG_OP;
+  }
+
+  if (opcode1 == "IMAD") {  // Differentiate between different IMAD operations
+                            // for power model
+    if ((opcode == "IMAD.MOV") || (opcode == "IMAD.IADD")) sp_op = INT__OP;
+  }
+
+  // fill regs information
+  num_regs = trace.reg_srcs_num + trace.reg_dsts_num;
+  num_operands = num_regs;
+  outcount = trace.reg_dsts_num;
+  for (unsigned m = 0; m < trace.reg_dsts_num; ++m) {
+    out[m] =
+        trace.reg_dest[m] + 1;  // Increment by one because GPGPU-sim starts
+                                // from R1, while SASS starts from R0
+    arch_reg.dst[m] = trace.reg_dest[m] + 1;
+  }
+
+  incount = trace.reg_srcs_num;
+  for (unsigned m = 0; m < trace.reg_srcs_num; ++m) {
+    in[m] = trace.reg_src[m] + 1;  // Increment by one because GPGPU-sim starts
+                                   // from R1, while SASS starts from R0
+    arch_reg.src[m] = trace.reg_src[m] + 1;
+  }
+
+  // fill generic operand
+  if(trace.generic_operand_num > 0){
+    m_generic_operand = trace.generic_operand;
+  } else {
+    m_generic_operand = generic_operand_type::INVALID;
+  }
+
+  // fill latency and initl
+  tconfig->set_latency(op, latency, initiation_interval);
+
+  // fill addresses
+  if (trace.tma_memadd_info != NULL) {
+    data_size = trace.tma_memadd_info->width;
+    std::bitset<WARP_SIZE> exec_mask(trace.mask);
+    if (exec_mask.count() > 1 || exec_mask.count() == 0) {
+      //assert(0 && "Right now TMA only supports single thread execution");
+    // Clear all bits of exec_mask and set just the LSB.
+    exec_mask.reset(); //< Fangjia hack during MICRO 2026 push when he was tracing FA4
+    exec_mask.set(0);
+    }
+    // Prepare a buffer for the addresses
+    new_addr_type *addr_buffer = new new_addr_type[trace.tma_memadd_info->addrs.size()];
+    for (unsigned i = 0; i < trace.tma_memadd_info->addrs.size(); ++i) {
+      addr_buffer[i] = trace.tma_memadd_info->addrs[i];
+    }
+    set_addr(exec_mask._Find_first(), addr_buffer, trace.tma_memadd_info->addrs.size());
+    delete[] addr_buffer;
+  } else if (trace.memadd_info != NULL) {
+    data_size = trace.memadd_info->width;
+    for (unsigned i = 0; i < warp_size(); ++i)
+      set_addr(i, trace.memadd_info->addrs[i]);
+  }
+
+  // handle special cases and fill memory space
+  switch (m_opcode) {
+    case OP_LDC:  // handle Load from Constant
+      data_size = 4;
+      memory_op = memory_load;
+      const_cache_operand = 1;
+      space.set_type(const_space);
+      cache_op = CACHE_ALL;
+      break;
+    case OP_LDG:
+    // LDGSTS is loading the values needed directly from the global memory to
+    // shared memory. Before this feature, the values need to be loaded to
+    // registers first, then store to the shared memory.
+    case OP_LDGSTS:  // Add for memcpy_async
+    case OP_LDL:
+      assert(data_size > 0);
+      memory_op = memory_load;
+      cache_op = CACHE_ALL;
+      if (m_opcode == OP_LDL)
+        space.set_type(local_space);
+      else
+        space.set_type(global_space);
+      // Add for LDGSTS instruction
+      if (m_opcode == OP_LDGSTS) m_is_ldgsts = true;
+      // check the cache scope, if its strong GPU, then bypass L1
+      if (trace.check_opcode_contain(opcode_tokens, "STRONG") &&
+          trace.check_opcode_contain(opcode_tokens, "GPU")) {
+        cache_op = CACHE_GLOBAL;
+      }
+      break;
+    case OP_STG:
+    case OP_STL:
+      assert(data_size > 0);
+      memory_op = memory_store;
+      cache_op = CACHE_ALL;
+      if (m_opcode == OP_STL)
+        space.set_type(local_space);
+      else
+        space.set_type(global_space);
+      break;
+    case OP_ATOMG:
+    case OP_RED:
+    case OP_ATOM:
+      assert(data_size > 0);
+      memory_op = memory_load;
+      op = LOAD_OP;
+      space.set_type(global_space);
+      m_isatomic = true;
+      cache_op = CACHE_GLOBAL;  // all the atomics should be done at L2
+      break;
+    case OP_LDS:
+      assert(data_size > 0);
+      memory_op = memory_load;
+      space.set_type(shared_space);
+      break;
+    case OP_STS:
+    case OP_STSM:
+      assert(data_size > 0);
+      memory_op = memory_store;
+      space.set_type(shared_space);
+      break;
+    case OP_ATOMS:
+      assert(data_size > 0);
+      m_isatomic = true;
+      memory_op = memory_load;
+      space.set_type(shared_space);
+      break;
+    case OP_LDSM:
+      assert(data_size > 0);
+      space.set_type(shared_space);
+      break;
+    case OP_ST:
+    case OP_LD:
+      assert(data_size > 0);
+      if (m_opcode == OP_LD)
+        memory_op = memory_load;
+      else
+        memory_op = memory_store;
+      // resolve generic loads
+      if (kernel_trace_info->shmem_base_addr == 0 ||
+          kernel_trace_info->local_base_addr == 0) {
+        // shmem and local addresses are not set
+        // assume all the mem reqs are shared by default
+        space.set_type(shared_space);
+      } else {
+        // check the first active address
+        for (unsigned i = 0; i < warp_size(); ++i)
+          if (active_mask.test(i)) {
+            if (trace.memadd_info->addrs[i] >=
+                    kernel_trace_info->shmem_base_addr &&
+                trace.memadd_info->addrs[i] <
+                    kernel_trace_info->local_base_addr)
+              space.set_type(shared_space);
+            else if (trace.memadd_info->addrs[i] >=
+                         kernel_trace_info->local_base_addr &&
+                     trace.memadd_info->addrs[i] <
+                         kernel_trace_info->local_base_addr +
+                             LOCAL_MEM_SIZE_MAX) {
+              space.set_type(local_space);
+              cache_op = CACHE_ALL;
+            } else {
+              space.set_type(global_space);
+              cache_op = CACHE_ALL;
+            }
+            break;
+          }
+      }
+
+      break;
+    case OP_BAR:
+      // TO DO: fill this correctly
+      bar_id = 0;
+      bar_count = (unsigned)-1;
+      bar_type = SYNC;
+
+      if(trace.check_opcode_contain(opcode_tokens, "SYNC", 1)){
+          if(trace.check_opcode_contain(opcode_tokens, "DEFER_BLOCKING", 2)) {
+            bar_type = SYNC;
+          } else {
+            // TODO: We don't fully understand the difference between BAR.SYNC and BAR.SYNC.DEFER_BLOCKING
+            // We assume they are the same for now
+            bar_type = SYNC;
+          }
+      } else if(trace.check_opcode_contain(opcode_tokens, "ARV", 1)) {
+        bar_type = ARRIVE;
+      }
+
+      // if two immediates are present, then the first one is the barrier id and
+      // the second one is the count
+      if(trace.imm_num == 2) {
+        bar_id = trace.imm_vals[0];
+        bar_count = trace.imm_vals[1];
+      }
+      // if one immediate is present, then it is the count. Barrier id may be in
+      // "dest" reg, although it is really not written to; or barrier id may not be given 
+      else if(trace.imm_num == 1){
+        static_assert(MAX_DST > 0, "MAX_DST must be greater than 0");
+        if(trace.reg_dest_val[0].has_value()){
+          // We don't know how to handle cases where threads have different barrier ids
+          assert(trace.reg_dest_val[0]->size() == 1);
+          bar_id = trace.reg_dest_val[0]->at(0);
+        } else {
+          // No register, sole immediate being 0 -> __sync_threads
+          bar_id = 0;
+        }
+        bar_count = trace.imm_vals[0] != 0 ? trace.imm_vals[0] : (unsigned)-1; // meaning all threads in the warp should wait
+      } else if(trace.imm_num == 0) {
+        // This is the case when processing legacy traces (e.g. rodinia 2 9.1 downloaded from tgrogers' ftp server)
+        // For example: 04c0 0000ffff 0 BAR.SYNC 0 0
+        bar_id = 0;
+        bar_count = (unsigned)-1;
+        bar_type = SYNC;
+      } else {
+        assert(0 && "Invalid/Unimplemented number of immediates for barrier");
+      }
+
+      // TO DO
+      // if bar_type = RED;
+      // set bar_type
+      // barrier_type bar_type;
+      // reduction_type red_type;
+      break;
+    // LDGDEPBAR is to form a group containing the previous LDGSTS instructions
+    // that have not been grouped yet. In the implementation, a group number
+    // will be assigned once the instruction is met.
+    case OP_LDGDEPBAR:
+      m_is_ldgdepbar = true;
+      break;
+    // DEPBAR is served as a warp-wise barrier that is only effective for LDGSTS
+    // instructions. It is associated with a immediate value. The immediate
+    // value indicates the last N LDGDEPBAR groups to not wait once the
+    // instruction is met. For example, if the immediate value is 1, then the
+    // last group is able to proceed even with DEPBAR present; if the immediate
+    // value is 0, then all of the groups need to finish before proceed.
+    case OP_DEPBAR:
+      m_is_depbar = true;
+      m_depbar_group_no = trace.imm;
+      break;
+    case OP_HADD2:
+    case OP_HADD2_32I:
+    case OP_HFMA2:
+    case OP_HFMA2_32I:
+    case OP_HMUL2_32I:
+    case OP_HSET2:
+    case OP_HSETP2:
+      initiation_interval =
+          initiation_interval / 2;  // FP16 has 2X throughput than FP32
+      if (initiation_interval <
+          1)  // Make sure initiaion interval never goes below 1
+        initiation_interval = 1;
+      break;
+    // TMA instructions
+    case OP_UBLKCP:
+      // Determine if this is a load or store by checking the source and destination space
+      // Src: shared, dst: global -> store
+      // Src: global, dst: shared -> load
+      // Src: shared, dst: shared -> nop
+      if (opcode.find("S.G") != std::string::npos) {
+        memory_op = memory_load;
+        space.set_type(shared_space);
+      } else if (opcode.find("G.S") != std::string::npos) {
+        memory_op = memory_store;
+        space.set_type(global_space);
+      } else {
+        memory_op = no_memory_op;
+      }
+      // TMA access L2 only
+      cache_op = CACHE_GLOBAL;
+      break;
+    case OP_UBLKRED:
+      memory_op = memory_store;
+      // TMA access L2 only
+      cache_op = CACHE_GLOBAL;
+      space.set_type(global_space);
+      break;
+    case OP_UBLKPF:
+    case OP_UTMAPF:
+      // TODO Handle prefetch properly, for now, assume it is a NOP
+      break;
+    case OP_UTMALDG:
+      memory_op = memory_load;
+      // TMA access L2 only
+      cache_op = CACHE_GLOBAL;
+      space.set_type(global_space);
+      break;
+    case OP_UTMASTG:
+    case OP_UTMAREDG:
+      memory_op = memory_store;
+      // TMA access L2 only
+      cache_op = CACHE_GLOBAL;
+      space.set_type(global_space);
+      break;
+    case OP_HGMMA: // example: HGMMA.64x64x16.F16 
+      // parse M/N/K dimensions and element size from the opcode
+      parse_gmma_opcode(trace.opcode, m_gmma_M_dim, m_gmma_N_dim, m_gmma_K_dim, m_gmma_element_bits);
+
+      // Is GSB specified? If so, set m_is_gmma_commit to true. 
+      // For now, we only recognize gsb0, no other gsb values are supported. 
+      if(trace.generic_operand_num > 0){
+        assert(trace.generic_operand == generic_operand_type::GSB0
+          && "Only gsb0 is supported for now");
+        m_is_gmma_commit = true;
+      }
+      break;
+    case OP_WARPGROUP:
+      // Only handles WARPGROUP.DEPBAR.LE instructions
+      // TODO: Handle WARPGROUP.ARRIVE instructions
+
+      assert(opcode_tokens[0] == "WARPGROUP");
+
+      // Check if second field is DEPBAR and third is LE
+      if (opcode_tokens.size() >= 3 && 
+          opcode_tokens[1] == "DEPBAR" &&
+          opcode_tokens[2] == "LE") {
+        m_is_gmma_wait = true;
+        assert(trace.imm_num == 1 && "WARPGROUP.DEPBAR.LE should have exactly one immediate");
+        bar_count = trace.imm_vals[0];
+      } else {
+        // Warn only once per unique unmodeled instruction
+        WARN_ONCE("unmodeled_inst", 
+            "WARNING:  unmodeled instruction : " + trace.opcode + 
+            " Opcode: " + opcode1 + " (further instances will be silently ignored)");
+        m_opcode = OP_NOP;
+        op = NO_OP;
+        sp_op = OTHER_OP;
+        oprnd_type = UN_OP;
+      }
+      break;
+    case OP_FADD2:
+    case OP_FMUL2:
+    case OP_FFMA2:
+      // These instructions takes a 2-in-1 SIMD approach, so we need to add more
+      // registers
+      assert(incount == trace.reg_srcs_num);
+      for (unsigned m = 0; m < incount; ++m) {
+        in[m + incount] = in[m] + 1;  // Increment by one because GPGPU-sim starts
+                                       // from R1, while SASS starts from R0
+        arch_reg.src[m + incount] = arch_reg.src[m] + 1;
+      }
+      incount *= 2;
+
+      assert(outcount == trace.reg_dsts_num);
+      for (unsigned m = 0; m < outcount; ++m) {
+        out[m + outcount] =
+            out[m] + 1;  // Increment by one because GPGPU-sim starts
+                                    // from R1, while SASS starts from R0
+        arch_reg.dst[m + outcount] = arch_reg.dst[m] + 1;
+      }
+      outcount *= 2;
+
+      break;
+    default:
+      break;
+  }
+
+  // Set progress-aware scheduling fields
+  task_id = trace.task_id;
+  task_remaining_work = trace.task_remaining_work;
+
+  return true;
+}
+
+trace_config::trace_config() {}
+
+void trace_config::reg_options(option_parser_t opp) {
+  option_parser_register(opp, "-trace", OPT_CSTR, &g_traces_filename,
+                         "traces kernel file"
+                         "traces kernel file directory",
+                         "./traces/kernelslist.g");
+
+  option_parser_register(opp, "-trace_opcode_latency_initiation_int", OPT_CSTR,
+                         &trace_opcode_latency_initiation_int,
+                         "Opcode latencies and initiation for integers in "
+                         "trace driven mode <latency,initiation>",
+                         "4,1");
+  option_parser_register(opp, "-trace_opcode_latency_initiation_sp", OPT_CSTR,
+                         &trace_opcode_latency_initiation_sp,
+                         "Opcode latencies and initiation for sp in trace "
+                         "driven mode <latency,initiation>",
+                         "4,1");
+  option_parser_register(opp, "-trace_opcode_latency_initiation_dp", OPT_CSTR,
+                         &trace_opcode_latency_initiation_dp,
+                         "Opcode latencies and initiation for dp in trace "
+                         "driven mode <latency,initiation>",
+                         "4,1");
+  option_parser_register(opp, "-trace_opcode_latency_initiation_sfu", OPT_CSTR,
+                         &trace_opcode_latency_initiation_sfu,
+                         "Opcode latencies and initiation for sfu in trace "
+                         "driven mode <latency,initiation>",
+                         "4,1");
+  option_parser_register(opp, "-trace_opcode_latency_initiation_tensor",
+                         OPT_CSTR, &trace_opcode_latency_initiation_tensor,
+                         "Opcode latencies and initiation for tensor in trace "
+                         "driven mode <latency,initiation>",
+                         "4,1");
+
+  for (unsigned j = 0; j < SPECIALIZED_UNIT_NUM; ++j) {
+    std::stringstream ss;
+    ss << "-trace_opcode_latency_initiation_spec_op_" << j + 1;
+    option_parser_register(opp, ss.str().c_str(), OPT_CSTR,
+                           &trace_opcode_latency_initiation_specialized_op[j],
+                           "specialized unit config"
+                           " <latency,initiation>",
+                           "4,4");
+  }
+}
+
+void trace_config::parse_config() {
+  sscanf(trace_opcode_latency_initiation_int, "%u,%u", &int_latency, &int_init);
+  sscanf(trace_opcode_latency_initiation_sp, "%u,%u", &fp_latency, &fp_init);
+  sscanf(trace_opcode_latency_initiation_dp, "%u,%u", &dp_latency, &dp_init);
+  sscanf(trace_opcode_latency_initiation_sfu, "%u,%u", &sfu_latency, &sfu_init);
+  sscanf(trace_opcode_latency_initiation_tensor, "%u,%u", &tensor_latency,
+         &tensor_init);
+
+  for (unsigned j = 0; j < SPECIALIZED_UNIT_NUM; ++j) {
+    sscanf(trace_opcode_latency_initiation_specialized_op[j], "%u,%u",
+           &specialized_unit_latency[j], &specialized_unit_initiation[j]);
+  }
+}
+void trace_config::set_latency(unsigned category, unsigned &latency,
+                               unsigned &initiation_interval) const {
+  initiation_interval = latency = 1;
+
+  switch (category) {
+    case ALU_OP:
+    case INTP_OP:
+    case BRANCH_OP:
+    case CALL_OPS:
+    case RET_OPS:
+      latency = int_latency;
+      initiation_interval = int_init;
+      break;
+    case SP_OP:
+      latency = fp_latency;
+      initiation_interval = fp_init;
+      break;
+    case DP_OP:
+      latency = dp_latency;
+      initiation_interval = dp_init;
+      break;
+    case SFU_OP:
+      latency = sfu_latency;
+      initiation_interval = sfu_init;
+      break;
+    case TENSOR_CORE_OP:
+      latency = tensor_latency;
+      initiation_interval = tensor_init;
+      break;
+    default:
+      break;
+  }
+  // for specialized units
+  if (category >= SPEC_UNIT_START_ID && category != NO_OP) {
+    unsigned spec_id = category - SPEC_UNIT_START_ID;
+    assert(spec_id >= 0 && spec_id < SPECIALIZED_UNIT_NUM);
+    latency = specialized_unit_latency[spec_id];
+    initiation_interval = specialized_unit_initiation[spec_id];
+  }
+}
+
+void trace_gpgpu_sim::createSIMTCluster() {
+  m_cluster = new simt_core_cluster *[m_shader_config->n_simt_clusters];
+  for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++)
+    m_cluster[i] =
+        new trace_simt_core_cluster(this, i, m_shader_config, m_memory_config,
+                                    m_shader_stats, m_memory_stats);
+}
+
+void trace_simt_core_cluster::create_shader_core_ctx() {
+  m_core = new shader_core_ctx *[m_config->n_simt_cores_per_cluster];
+  for (unsigned i = 0; i < m_config->n_simt_cores_per_cluster; i++) {
+    unsigned sid = m_config->cid_to_sid(i, m_cluster_id);
+    m_core[i] = new trace_shader_core_ctx(m_gpu, this, sid, m_cluster_id,
+                                          m_config, m_mem_config, m_stats);
+    m_core_sim_order.push_back(i);
+  }
+}
+
+void trace_shader_core_ctx::create_shd_warp() {
+  m_warp.resize(m_config->max_warps_per_shader);
+  for (unsigned k = 0; k < m_config->max_warps_per_shader; ++k) {
+    m_warp[k] = new trace_shd_warp_t(this, m_config->warp_size);
+  }
+}
+
+void trace_shader_core_ctx::get_pdom_stack_top_info(unsigned warp_id,
+                                                    const warp_inst_t *pI,
+                                                    unsigned *pc,
+                                                    unsigned *rpc) {
+  // In trace-driven mode, we assume no control hazard
+  assert(pI != NULL && "Unexpexted behaviour , inst should not be null");
+  *pc = pI->pc;
+  *rpc = pI->pc;
+}
+
+const active_mask_t &trace_shader_core_ctx::get_active_mask(
+    unsigned warp_id, const warp_inst_t *pI) {
+  // For Trace-driven, the active mask already set in traces, so
+  // just read it from the inst
+  return pI->get_active_mask();
+}
+
+unsigned trace_shader_core_ctx::sim_init_thread(
+    kernel_info_t &kernel, ptx_thread_info **thread_info, int sid, unsigned tid,
+    unsigned threads_left, unsigned num_threads, core_t *core,
+    unsigned hw_cta_id, unsigned hw_warp_id, gpgpu_t *gpu) {
+  if (kernel.no_more_ctas_to_run()) {
+    return 0;  // finished!
+  }
+
+  if (kernel.more_threads_in_cta()) {
+    kernel.increment_thread_id();
+  }
+
+  if (!kernel.more_threads_in_cta()) kernel.increment_cta_id();
+
+  return 1;
+}
+
+void trace_shader_core_ctx::init_warps(unsigned cta_id, unsigned start_thread,
+                                       unsigned end_thread, unsigned ctaid,
+                                       int cta_size, kernel_info_t &kernel) {
+  // call base class
+  shader_core_ctx::init_warps(cta_id, start_thread, end_thread, ctaid, cta_size,
+                              kernel);
+
+  // then init traces
+  unsigned start_warp = start_thread / m_config->warp_size;
+  unsigned end_warp = end_thread / m_config->warp_size +
+                      ((end_thread % m_config->warp_size) ? 1 : 0);
+
+  init_traces(start_warp, end_warp, kernel);
+}
+
+const warp_inst_t *trace_shader_core_ctx::get_next_inst(unsigned warp_id,
+                                                        address_type pc) {
+  // read the inst from the traces
+  trace_shd_warp_t *m_trace_warp =
+      static_cast<trace_shd_warp_t *>(m_warp[warp_id]);
+  const trace_warp_inst_t *ret = m_trace_warp->get_next_trace_inst();
+  if (m_trace_warp->trace_done()) {
+    if (!m_warp[warp_id]->inst_in_pipeline() &&
+        m_warp[warp_id]->stores_done() &&
+        !m_scoreboard->pendingWrites(warp_id)) {
+      for (unsigned t = 0; t < m_warp_size; t++) {
+        if (m_warp[warp_id]->test_active(t)) {
+          m_warp[warp_id]->set_completed(t);
+        }
+      }
+      m_barriers.warp_exit(warp_id);
+    }
+  }
+  return ret;
+}
+
+void trace_shader_core_ctx::updateSIMTStack(unsigned warpId,
+                                            warp_inst_t *inst) {
+  // No SIMT-stack in trace-driven  mode
+}
+
+void trace_shader_core_ctx::init_traces(unsigned start_warp, unsigned end_warp,
+                                        kernel_info_t &kernel) {
+  std::vector<std::vector<inst_trace_t> *> threadblock_traces;
+  for (unsigned i = start_warp; i < end_warp; ++i) {
+    trace_shd_warp_t *m_trace_warp = static_cast<trace_shd_warp_t *>(m_warp[i]);
+    m_trace_warp->clear();
+    threadblock_traces.push_back(&(m_trace_warp->warp_traces));
+  }
+  trace_kernel_info_t &trace_kernel =
+      static_cast<trace_kernel_info_t &>(kernel);
+  trace_kernel.get_next_threadblock_traces(threadblock_traces);
+
+  // set the pc from the traces and ignore the functional model
+  for (unsigned i = start_warp; i < end_warp; ++i) {
+    trace_shd_warp_t *m_trace_warp = static_cast<trace_shd_warp_t *>(m_warp[i]);
+    m_trace_warp->set_next_pc(m_trace_warp->get_start_trace_pc());
+    m_trace_warp->set_kernel(&trace_kernel);
+  }
+}
+
+void trace_shader_core_ctx::checkExecutionStatusAndUpdate(warp_inst_t &inst,
+                                                          unsigned t,
+                                                          unsigned tid) {
+  if (inst.isatomic()) m_warp[inst.warp_id()]->inc_n_atomic();
+
+  if (inst.space.is_local() && (inst.is_load() || inst.is_store())) {
+    new_addr_type localaddrs[MAX_ACCESSES_PER_INSN_PER_THREAD];
+    unsigned num_addrs;
+    num_addrs = translate_local_memaddr(
+        inst.get_addr(t), tid,
+        m_config->n_simt_clusters * m_config->n_simt_cores_per_cluster,
+        inst.data_size, (new_addr_type *)localaddrs);
+    inst.set_addr(t, (new_addr_type *)localaddrs, num_addrs);
+  }
+}
+
+void trace_shader_core_ctx::func_exec_inst(warp_inst_t &inst) {
+  for (unsigned t = 0; t < m_warp_size; t++) {
+    if (inst.active(t)) {
+      unsigned warpId = inst.warp_id();
+      unsigned tid = m_warp_size * warpId + t;
+
+      // virtual function
+      checkExecutionStatusAndUpdate(inst, t, tid);
+    }
+  }
+  // here, we generate memory acessess and set the status if thread (done?)
+  if (inst.is_load() || inst.is_store()) {
+    inst.generate_mem_accesses();
+  }
+}
+
+void trace_shader_core_ctx::issue_warp(register_set &warp,
+                                       const warp_inst_t *pI,
+                                       const active_mask_t &active_mask,
+                                       unsigned warp_id, unsigned sch_id) {
+  shader_core_ctx::issue_warp(warp, pI, active_mask, warp_id, sch_id);
+
+  // delete warp_inst_t class here, it is not required anymore by gpgpu-sim
+  // after issue
+  delete pI;
+}
+
+void parse_gmma_opcode(const std::string &full_opcode, int &M_dim, int &N_dim, int &K_dim, int &element_size_bits){
+  // E.g., HGMMA.64x64x16.F32.BF16 means M_dim=N_dim=64, K_dim=16, element_size=16, accumulator_type=F32
+  // full_opcode is in the format of "HGMMA.M_dimxN_dimxK_dim.element_size"
+  
+  // Initialize default values
+  M_dim = N_dim = K_dim = element_size_bits = 0;
+  
+  // Use the existing tokenizer to split the opcode
+  std::vector<std::string> opcode_tokens = inst_trace_t::get_opcode_tokens(full_opcode);
+  
+  // Expect at least 3 parts: HGMMA, dimensions, element_type
+  if (opcode_tokens.size() < 3) {
+    std::cerr << "Warning: Invalid GMMA opcode format: " << full_opcode << std::endl;
+    return;
+  }
+  
+  // Parse dimensions from the second part (e.g., "64x64x16")
+  std::string dim_part = opcode_tokens[1];
+  std::stringstream dim_ss(dim_part);
+  std::string dim_token;
+  std::vector<int> dimensions;
+  
+  while (std::getline(dim_ss, dim_token, 'x')) {
+    try {
+      dimensions.push_back(std::stoi(dim_token));
+    } catch (const std::exception& e) {
+      std::cerr << "Warning: Failed to parse dimension: " << dim_token << std::endl;
+      return;
+    }
+  }
+  
+  // Expect exactly 3 dimensions: M, N, K
+  if (dimensions.size() != 3) {
+    std::cerr << "Warning: Expected 3 dimensions (MxNxK) but got " << dimensions.size() << std::endl;
+    return;
+  }
+  
+  M_dim = dimensions[0];
+  N_dim = dimensions[1];
+  K_dim = dimensions[2];
+  
+  // Parse element size from the data type (last part)
+  std::string data_type = opcode_tokens[opcode_tokens.size() - 1];
+  
+  // Map data type to element size in bytes
+  if (data_type == "F16" || data_type == "BF16") {
+    element_size_bits = 16;  // 16-bit types
+  } else if (data_type == "F32" || data_type == "TF32") {
+    element_size_bits = 32;  // 32-bit float
+  } else if (data_type == "S8" || data_type == "U8") {
+    element_size_bits = 8;  // 8-bit integer types
+  } else if (data_type == "S4" || data_type == "U4") {
+    element_size_bits = 4;  // 4-bit types, but represented as 1 byte minimum
+  } else if (data_type == "F64") {
+    element_size_bits = 64;  // 64-bit double
+  } else if (data_type == "I32") {
+    element_size_bits = 32;  // 32-bit integer
+  } else {
+    std::cerr << "Warning: Unknown data type: " << data_type << std::endl;
+    element_size_bits = 16;  // Default to 16 bits
+  }
+}

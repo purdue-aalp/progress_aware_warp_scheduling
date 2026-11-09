@@ -1,0 +1,7 @@
+{
+  "program_structure": {
+    "file": "kernel-4-ctx_0x641267dc1560.no_spinloop_traceg.xz",
+    "softmax": { "start_lineno": 292, "end_lineno": 744 },
+    "gemm": { "start_lineno": 40038, "end_lineno": 40262 }
+  }
+}

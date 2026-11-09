@@ -1,0 +1,189 @@
+// developed by Mahmoud Khairy, Purdue Univ
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string>
+#include <vector>
+#include <optional>
+
+#include "abstract_hardware_model.h"
+
+#ifndef TRACE_PARSER_H
+#define TRACE_PARSER_H
+
+#define WARP_SIZE 32
+#define MAX_DST 1
+#define MAX_SRC 4
+
+enum command_type {
+  kernel_launch = 1,
+  cpu_gpu_mem_copy,
+  gpu_cpu_mem_copy,
+};
+
+enum address_space { GLOBAL_MEM = 1, SHARED_MEM, LOCAL_MEM, TEX_MEM };
+
+enum address_scope {
+  L1_CACHE = 1,
+  L2_CACHE,
+  SYS_MEM,
+};
+
+// TODO Fix this shared enum with tracer tool
+enum address_format { list_all = 0, base_stride = 1, base_delta = 2, tma_list_all = 3, tma_base_delta = 4 };
+
+struct trace_command {
+  std::string command_string;
+  command_type m_type;
+};
+
+struct inst_memadd_info_t {
+  uint64_t addrs[WARP_SIZE];
+  int32_t width;
+
+  void base_stride_decompress(unsigned long long base_address, int stride,
+                              const std::bitset<WARP_SIZE> &mask);
+  void base_delta_decompress(unsigned long long base_address,
+                             const std::vector<long long> &deltas,
+                             const std::bitset<WARP_SIZE> &mask);
+};
+
+struct tma_inst_memaddr_info_t {
+  std::vector<uint64_t> addrs;
+  int32_t width;
+  void base_delta_decompress(unsigned long long base_address,
+                             const std::vector<long long> &deltas,
+                             const std::bitset<WARP_SIZE> &mask);
+};
+
+struct inst_trace_t {
+  inst_trace_t();
+  inst_trace_t(const inst_trace_t &b);
+
+  unsigned line_num;
+  unsigned m_pc;
+  unsigned mask;
+  unsigned reg_dsts_num;
+  unsigned reg_dest[MAX_DST];
+  std::string opcode;
+  unsigned reg_srcs_num;
+  unsigned reg_src[MAX_SRC];
+  unsigned imm_num = 0;
+  uint64_t imm_vals[2] = {}; 
+  unsigned generic_operand_num = 0;
+  generic_operand_type generic_operand = generic_operand_type::INVALID; // for now only one gsb operand is supported
+
+  // A reference to the first imm value for backward compatibility
+  uint64_t &imm = imm_vals[0];
+
+  std::optional<std::vector<uint32_t>> reg_dest_val[MAX_DST];
+  std::optional<std::vector<uint32_t>> reg_src_val[MAX_SRC];
+
+  // Progress-aware scheduling fields
+  int task_id{0}; // The lower the task_id, the higher the priority
+  int task_remaining_work{0}; // Among warps of the same task id, the warp with the higher task_remaining_work has higher priority
+
+  inst_memadd_info_t *memadd_info = nullptr;
+  tma_inst_memaddr_info_t *tma_memadd_info = nullptr;
+
+  bool parse_from_string(std::string trace, unsigned tracer_version,
+                         unsigned enable_lineinfo);
+
+  bool check_opcode_contain(const std::vector<std::string> &opcode,
+                            std::string param, unsigned index) const;
+  bool check_opcode_contain(const std::vector<std::string> &opcode,
+                            std::string param) const;
+
+  unsigned get_datawidth_from_opcode(
+      const std::vector<std::string> &opcode) const;
+
+  std::vector<std::string> get_opcode_tokens() const;
+
+  static std::vector<std::string> get_opcode_tokens(const std::string &full_opcode);
+
+  ~inst_trace_t();
+};
+
+class PipeReader {
+ public:
+  PipeReader(const std::string &filePath);
+
+  // Destructor to close the pipe
+  ~PipeReader() {
+    if (pipe) {
+      pclose(pipe);  // Close the pipe when done
+    }
+  }
+
+  // It does not make sense to implement copy semantics for PipeReader,
+  // because each instance should hold a unique Linux pipe handle
+  PipeReader(const PipeReader &) = delete;
+  PipeReader &operator=(const PipeReader &) = delete;
+
+  // Move semantics can be supported
+  PipeReader(PipeReader &&) noexcept;
+  PipeReader &operator=(PipeReader &&) noexcept;
+
+  // Read one line
+  bool readLine(std::string &line);
+
+ private:
+  FILE *pipe = NULL;    // Store the pipe
+  std::string command;  // Store the shell command to be executed
+
+  // Helper function to check if a string ends with a specific suffix (file
+  // extension)
+  bool hasEnding(const std::string &fullString, const std::string &ending);
+
+  void OpenFile(const std::string &filePath);
+};
+
+struct kernel_trace_t {
+  kernel_trace_t(const std::string &filePath);
+
+  std::string kernel_name;
+  unsigned kernel_id;
+  unsigned grid_dim_x;
+  unsigned grid_dim_y;
+  unsigned grid_dim_z;
+  unsigned tb_dim_x;
+  unsigned tb_dim_y;
+  unsigned tb_dim_z;
+  unsigned shmem;
+  unsigned nregs;
+  unsigned long long cuda_stream_id;
+  unsigned binary_verion;
+  unsigned enable_lineinfo;
+  unsigned trace_verion;
+  std::string nvbit_verion;
+  unsigned long long shmem_base_addr;
+  unsigned long long local_base_addr;
+  PipeReader pipeReader;
+};
+
+class trace_parser {
+ public:
+  trace_parser() {}
+  trace_parser(const char *kernellist_filepath);
+
+  std::vector<trace_command> parse_commandlist_file();
+
+  kernel_trace_t *parse_kernel_info(const std::string &kerneltraces_filepath);
+
+  void parse_memcpy_info(const std::string &memcpy_command, size_t &add,
+                         size_t &count);
+
+  void get_next_threadblock_traces(
+      std::vector<std::vector<inst_trace_t> *> threadblock_traces,
+      unsigned trace_version, unsigned enable_lineinfo,
+      class PipeReader &pipeReader);
+
+  void kernel_finalizer(kernel_trace_t *trace_info);
+
+ private:
+  std::string kernellist_filename;
+};
+
+#endif
