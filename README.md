@@ -159,11 +159,15 @@ Public NVBit releases have supported TMA instrumentation since
 
 ### What this affects
 
-- **The tracer.** `util/tracer_nvbit/tracer_tool/` was developed and tested
-  only against the NDA-protected pre-release NVBit build. There is no
-  guarantee that it builds or works with any public NVBit release, including
-  1.8 and later: some of the TMA functions it calls have different names or
-  signatures in public NVBit 1.8. The inherited
+- **The tracer.** `util/tracer_nvbit/tracer_tool/` was developed against the
+  NDA-protected pre-release NVBit build. As shipped, it does not build against
+  public NVBit 1.8.2, because some of the TMA functions it calls have
+  different names or signatures there. With small source changes, which are
+  not included in this repository, it works: using public NVBit 1.8.2 and
+  CUDA 13.3 on a Blackwell GPU (compute capability 10.0), it traced CUTLASS
+  example 77 into a trace with the same structure as the archetype trace in
+  `traces/`, and simulating the two gives cycle counts within 0.4% of each
+  other. We have not tested other workloads or NVBit versions. The inherited
   `util/tracer_nvbit/install_nvbit.sh` downloads public NVBit 1.7.4, which
   lacks the TMA APIs altogether.
 
